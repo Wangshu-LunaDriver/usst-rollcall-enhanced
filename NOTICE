@@ -1,0 +1,11 @@
+usst-rollcall — local enhanced version
+
+Based on: Nitmi/usst-rollcall v0.1.6
+Upstream baseline commit: 93a4c3e
+
+Original project Copyright (c) 2026 Nitmi
+Local modifications Copyright (c) 2026 Wangshu-LunaDriver
+
+This repository, including the local modifications, is distributed under the
+MIT License. The upstream LICENSE text is retained verbatim in the LICENSE file.
+This is a community-modified version and is not an official upstream release.

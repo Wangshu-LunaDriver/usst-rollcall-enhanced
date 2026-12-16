@@ -1,0 +1,37 @@
+# 上海理工大学军工路校区 · 雷达签到候选坐标示例（WGS-84）
+# 这是配置模板：请先备份自己的 config.yaml，再把下面的 accounts 配置合并进去，
+# 不要直接覆盖已保存的登录、通知等配置。坐标依据与实测状态见 docs/radar-locations.md。
+
+accounts:
+  - id: main
+    name: Main
+    enabled: true
+    sign:
+      enabled: true
+      number_enabled: true
+      radar_enabled: true
+      notify_result: true
+      # 临时网络错误才退避重试；平台明确拒绝或取不到数字码不盲试
+      retry_max_attempts: 10
+      retry_backoff_base_seconds: 30
+      retry_backoff_max_seconds: 900
+      retry_backoff_jitter: 0.2
+      # 顺序尝试；某门课确认成功后，本地会记住该位置并在下次优先尝试。
+      # 仅“三教门口”经过一次真实雷达签到确认，其余为候选点。
+      radar_locations:
+        - name: 三教门口
+          latitude: 31.29682385
+          longitude: 121.5514541
+          accuracy: 4.9
+        - name: 一教门口
+          latitude: 31.29391335
+          longitude: 121.5511817
+          accuracy: 4.9
+        - name: 四教门口
+          latitude: 31.288823
+          longitude: 121.55308065
+          accuracy: 4.9
+        - name: 卓越楼
+          latitude: 31.29116395
+          longitude: 121.5506673
+          accuracy: 4.9
