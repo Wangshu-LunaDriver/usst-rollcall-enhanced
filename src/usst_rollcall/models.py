@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Rollcall(BaseModel):
@@ -26,6 +27,22 @@ class Rollcall(BaseModel):
     rollcall_status: str | None = None
     status: str | None = None
     scored: bool | None = None
+    discovery_sources: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _infer_type_flags_from_tokens(self) -> "Rollcall":
+        """平台有些列表只在 source/type 里写类型，补齐成布尔标记供后续逻辑使用。"""
+        raw = self.model_extra or {}
+        tokens: set[str] = set()
+        for key in ("source", "type", "rollcall_type", "sign_type", "attendance_type"):
+            value = raw.get(key)
+            if isinstance(value, str):
+                tokens.update(re.split(r"[^a-z0-9]+", value.strip().lower()))
+        if tokens & {"radar", "location"} and self.is_radar is not True:
+            self.is_radar = True
+        if tokens & {"number", "digit"} and self.is_number is not True:
+            self.is_number = True
+        return self
 
     @property
     def key(self) -> str:
@@ -59,10 +76,12 @@ class Rollcall(BaseModel):
         raw = self.model_extra or {}
         if any(raw.get(key) is True for key in ("is_qr", "isQrcode", "qrcode")):
             return True
-        for key in ("type", "rollcall_type", "sign_type", "attendance_type"):
+        for key in ("source", "type", "rollcall_type", "sign_type", "attendance_type"):
             value = raw.get(key)
-            if isinstance(value, str) and any(token in value.lower() for token in ("qrcode", "qr_code", "qr-code")):
-                return True
+            if isinstance(value, str):
+                tokens = set(re.split(r"[^a-z0-9]+", value.strip().lower()))
+                if tokens & {"qr", "qrcode"}:
+                    return True
         return False
 
     @property
@@ -80,6 +99,51 @@ class RollcallResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     rollcalls: list[Rollcall] = Field(default_factory=list)
+    source_errors: dict[str, str] = Field(default_factory=dict)
+
+
+_TYPE_FLAGS = ("is_number", "is_radar", "is_qrcode", "is_qr", "is_qr_code")
+
+
+def _is_missing(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _merge_duplicate(primary: Rollcall, secondary: Rollcall) -> Rollcall:
+    """同一场签到出现在两路结果里时保留雷达主记录，并补齐它缺的字段。"""
+    merged = primary.model_dump()
+    for key, value in secondary.model_dump().items():
+        if key == "discovery_sources":
+            continue
+        if _is_missing(merged.get(key)) and not _is_missing(value):
+            merged[key] = value
+        elif key in _TYPE_FLAGS and value is True:
+            merged[key] = True
+    sources = list(dict.fromkeys([*primary.discovery_sources, *secondary.discovery_sources]))
+    merged["discovery_sources"] = sources
+    return Rollcall.model_validate(merged)
+
+
+def merge_rollcall_sources(sources: list[tuple[str, list[Rollcall]]]) -> list[Rollcall]:
+    """按平台签到 id 合并多路结果；保留首次出现顺序，重复项只出现一次。"""
+    merged: dict[str, Rollcall] = {}
+    order: list[str] = []
+    for source_name, rollcalls in sources:
+        for rollcall in rollcalls:
+            tagged = rollcall.model_copy(
+                update={
+                    "discovery_sources": list(
+                        dict.fromkeys([*rollcall.discovery_sources, source_name])
+                    )
+                }
+            )
+            key = tagged.key
+            if key not in merged:
+                merged[key] = tagged
+                order.append(key)
+            else:
+                merged[key] = _merge_duplicate(merged[key], tagged)
+    return [merged[key] for key in order]
 
 
 class SessionTokens(BaseModel):
