@@ -4,6 +4,7 @@ import re
 import time
 from collections.abc import Callable
 from datetime import datetime, time as datetime_time, timedelta, timezone
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -11,7 +12,7 @@ from rich.console import Console
 
 from .client import TronClassClient, TronClassError
 from .config import RadarLocationConfig, SignConfig
-from .models import NotificationMessage, Rollcall, SignResult
+from .models import NotificationMessage, Rollcall, RollcallResponse, SignResult
 from .notify import Notifier
 from .retry_policy import TRANSIENT_HTTP_STATUSES, compute_backoff_delay
 from .signer import (
@@ -641,6 +642,14 @@ def flush_pending_expiry_notifications(
     return delivered
 
 
+def fetch_active_rollcalls(client: Any) -> RollcallResponse:
+    """优先走两路合并；只实现单路 get_rollcalls 的测试替身继续兼容。"""
+    getter = getattr(client, "get_active_rollcalls", None)
+    if callable(getter):
+        return getter()
+    return client.get_rollcalls()
+
+
 def poll_once(
     account_id: str,
     account_name: str,
@@ -649,7 +658,9 @@ def poll_once(
     notifier: Notifier | None = None,
     sign_config: SignConfig | None = None,
 ) -> list[Rollcall]:
-    response = client.get_rollcalls()
+    response = fetch_active_rollcalls(client)
+    for source, error in response.source_errors.items():
+        console.print(f"[{account_id}] 签到来源 {source} 暂不可用，已保留其他来源：{error}")
     new_rollcalls: list[Rollcall] = []
     for rollcall in response.rollcalls:
         is_new = state.upsert_seen(account_id, rollcall)
