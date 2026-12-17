@@ -40,6 +40,7 @@ from .state import StateStore
 from .watcher import (
     apply_cached_radar_location,
     deliver_rollcall_notifications,
+    fetch_active_rollcalls,
     flush_pending_expiry_notifications,
     flush_pending_result_notifications,
     handle_expired_rollcall,
@@ -276,13 +277,16 @@ def _print_dry_run_report(
     sign_config: SignConfig,
     client: TronClassClient,
     state_store: StateStore,
+    source_errors: dict[str, str] | None = None,
 ) -> None:
     """Read-only attendance check: no submissions, notifications, or state writes."""
     console.print(f"[bold][{account.id}] DRY RUN：只检查，不提交、不发通知、不改状态库。[/bold]")
+    for source, error in (source_errors or {}).items():
+        console.print(f"[yellow][{account.id}] 签到来源 {source} 暂不可用，已保留其他来源：{error}[/yellow]")
     if not response_rollcalls:
         console.print(f"[{account.id}] 当前没有签到任务。")
         return
-    table = Table("Course", "Type", "Platform status", "What watch would do", "Read-only probe")
+    table = Table("Course", "Type", "Source", "Platform status", "What watch would do", "Read-only probe")
     for rollcall in response_rollcalls:
         plan = describe_sign_plan(rollcall, sign_config)
         previous_status = state_store.get_sign_status(account.id, rollcall.key)
@@ -310,6 +314,7 @@ def _print_dry_run_report(
         table.add_row(
             rollcall.display_title,
             rollcall.type_label,
+            ", ".join(rollcall.discovery_sources) or "-",
             rollcall.status or rollcall.rollcall_status or "-",
             plan,
             probe,
@@ -575,7 +580,7 @@ def poll_once_command(
                 _ensure_account_session(config, account, session_store)
                 try:
                     with TronClassClient(config.http, session_store) as client:
-                        response = client.get_rollcalls()
+                        response = fetch_active_rollcalls(client)
                         if dry_run:
                             _print_dry_run_report(
                                 account,
@@ -583,8 +588,13 @@ def poll_once_command(
                                 sign_config=sign_config,
                                 client=client,
                                 state_store=state_store,
+                                source_errors=response.source_errors,
                             )
                         else:
+                            for source, error in response.source_errors.items():
+                                console.print(
+                                    f"[yellow][{account.id}] 签到来源 {source} 暂不可用，已保留其他来源：{error}[/yellow]"
+                                )
                             _process_rollcalls(
                                 account,
                                 response.rollcalls,
@@ -599,7 +609,7 @@ def poll_once_command(
                     if exc.status_code != 401 or not _try_relogin(config, account, session_store):
                         raise
                     with TronClassClient(config.http, session_store) as client:
-                        response = client.get_rollcalls()
+                        response = fetch_active_rollcalls(client)
                         if dry_run:
                             _print_dry_run_report(
                                 account,
@@ -607,8 +617,13 @@ def poll_once_command(
                                 sign_config=sign_config,
                                 client=client,
                                 state_store=state_store,
+                                source_errors=response.source_errors,
                             )
                         else:
+                            for source, error in response.source_errors.items():
+                                console.print(
+                                    f"[yellow][{account.id}] 签到来源 {source} 暂不可用，已保留其他来源：{error}[/yellow]"
+                                )
                             _process_rollcalls(
                                 account,
                                 response.rollcalls,
