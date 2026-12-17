@@ -1174,6 +1174,66 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertTrue(qr_rollcall.is_qr)
         self.assertEqual(qr_rollcall.type_label, "qrcode")
 
+    def test_qr_type_is_recognized_from_source_or_type_tokens(self):
+        for payload in (
+            {"source": "qr", "type": "another"},
+            {"type": "qr_rollcall"},
+            {"type": "QRCode"},
+            {"type": "qr-code"},
+        ):
+            with self.subTest(payload=payload):
+                rollcall = Rollcall(id="qr3", **payload)
+                self.assertTrue(rollcall.is_qr)
+                self.assertEqual(rollcall.type_label, "qrcode")
+        radar = Rollcall(
+            id="r3",
+            source="radar",
+            type="another",
+            is_radar=True,
+            is_number=False,
+            is_qrcode=None,
+            is_qr_code=None,
+        )
+        self.assertFalse(radar.is_qr)
+        self.assertEqual(radar.type_label, "radar")
+
+    def test_qr_rollcall_with_null_flags_sends_manual_scan_email_without_retry(self):
+        notifier = FakeNotifier()
+        sign_config = SignConfig(enabled=True, radar_enabled=True, number_enabled=True, notify_result=True)
+        qr_rollcall = Rollcall(
+            rollcall_id=765620,
+            course_title="医用生物化学(2026-2027-1)-19003684-01",
+            is_expired=False,
+            is_number=False,
+            is_radar=False,
+            is_qrcode=None,
+            is_qr_code=None,
+            rollcall_status="in_progress",
+            status="absent",
+            source="qr",
+            type="qr_rollcall",
+        )
+        self.assertTrue(qr_rollcall.is_qr)
+        self.assertEqual(qr_rollcall.type_label, "qrcode")
+        with tempfile.TemporaryDirectory() as tmp, StateStore(Path(tmp) / "state.sqlite3") as state:
+            client = RollcallClient([qr_rollcall])
+            poll_once("main", self.ACCOUNT, client, state, notifier, sign_config)
+            poll_once("main", self.ACCOUNT, client, state, notifier, sign_config)
+            self.assertEqual(len(notifier.messages), 1)
+            message = notifier.messages[0]
+            self.assertEqual(message.title, f"二维码签到，请手动扫码｜{qr_rollcall.course_title}")
+            self.assertIn("签到方式：二维码签到", message.body)
+            self.assertIn("下一步：请使用手机扫码或按平台要求完成签到。", message.body)
+            self.assertNotIn("未知类型", message.body)
+            self.assertEqual(state.get_sign_status("main", "765620"), "skipped")
+            self.assertFalse(state.is_sign_retry_pending("main", "765620", max_attempts=10))
+            self.assertTrue(state.was_result_notified("main", "765620"))
+            row = state.conn.execute(
+                "SELECT type_label FROM rollcall_events WHERE account_id = ? AND rollcall_key = ?",
+                ("main", "765620"),
+            ).fetchone()
+            self.assertEqual(row["type_label"], "qrcode")
+
     def test_retry_pending_then_expired_sends_only_one_expiry_alert(self):
         notifier = FakeNotifier()
         sign_config = SignConfig(
@@ -1418,6 +1478,142 @@ class LoggingAndLockTests(unittest.TestCase):
             first.release()
             self.assertTrue(second.acquire())
             second.release()
+
+
+class QueueHTTP:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append({"method": method, "url": url, "params": kwargs.get("params")})
+        status, payload = self.responses.pop(0)
+        return httpx.Response(
+            status,
+            json=payload,
+            request=httpx.Request(method, "https://1906.usst.edu.cn" + url),
+        )
+
+    def close(self):
+        pass
+
+
+class ActiveDiscoveryTests(unittest.TestCase):
+    def make_client(self, responses):
+        client = TronClassClient(HttpConfig(), SessionStore(Path("__unused_test_session__.json")))
+        client.client.close()
+        fake_http = QueueHTTP(responses)
+        client.client = fake_http
+        return client, fake_http
+
+    def test_timetable_rollcalls_uses_all_course_ids_and_caches_courses(self):
+        courses = {"courses": [{"id": 101}, {"id": "202"}, {"id": 101}, {"name": "无 id"}]}
+        client, fake = self.make_client(
+            [(200, courses), (200, {"rollcalls": []}), (200, {"rollcalls": []})]
+        )
+        try:
+            first = client.get_timetable_rollcalls(rollcall_date="2026-12-17")
+            second = client.get_timetable_rollcalls(rollcall_date="2026-12-17")
+        finally:
+            client.close()
+        self.assertEqual(first.rollcalls, [])
+        self.assertEqual(second.rollcalls, [])
+        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(fake.calls[0]["url"], "/api/my-courses")
+        self.assertEqual(fake.calls[0]["params"], {"per_page": 1000})
+        self.assertEqual(
+            fake.calls[1]["params"],
+            [("course_ids[]", "101"), ("course_ids[]", "202"), ("rollcall_date", "2026-12-17")],
+        )
+        self.assertEqual(fake.calls[2]["url"], "/api/timetable_rollcalls")
+
+    def test_active_rollcalls_merges_and_dedupes_two_sources(self):
+        radar = {
+            "rollcalls": [
+                {"rollcall_id": "r1", "course_title": "Math", "is_radar": True, "course_id": "c1"},
+                {"rollcall_id": "shared", "course_id": "c1", "is_qrcode": False},
+            ]
+        }
+        timetable = {
+            "rollcalls": [
+                {"rollcall_id": "shared", "source": "number", "type": "another", "course_title": "Physics"},
+                {"rollcall_id": "t1", "source": "radar", "type": "another", "course_title": "English"},
+            ]
+        }
+        client, fake = self.make_client(
+            [(200, radar), (200, {"courses": [{"id": "c1"}]}), (200, timetable)]
+        )
+        try:
+            response = client.get_active_rollcalls(rollcall_date="2026-12-17")
+        finally:
+            client.close()
+        self.assertEqual([item.key for item in response.rollcalls], ["r1", "shared", "t1"])
+        self.assertEqual([call["url"] for call in fake.calls], ["/api/radar/rollcalls", "/api/my-courses", "/api/timetable_rollcalls"])
+        self.assertEqual(response.source_errors, {})
+        by_id = {item.key: item for item in response.rollcalls}
+        self.assertEqual(by_id["r1"].discovery_sources, ["radar"])
+        self.assertEqual(by_id["shared"].discovery_sources, ["radar", "timetable"])
+        self.assertTrue(by_id["shared"].is_number)
+        self.assertEqual(by_id["shared"].course_title, "Physics")
+        self.assertTrue(by_id["t1"].is_radar)
+        self.assertEqual(by_id["t1"].type_label, "radar")
+        self.assertEqual(by_id["t1"].discovery_sources, ["timetable"])
+
+    def test_active_rollcalls_degrades_when_course_list_fails(self):
+        radar = {"rollcalls": [{"rollcall_id": "r1", "is_radar": True}]}
+        client, fake = self.make_client(
+            [(200, radar), (403, {"message": "forbidden"})]
+        )
+        try:
+            response = client.get_active_rollcalls(rollcall_date="2026-12-17")
+        finally:
+            client.close()
+        self.assertEqual([item.key for item in response.rollcalls], ["r1"])
+        self.assertIn("HTTP 403", response.source_errors["timetable"])
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_active_rollcalls_degrades_when_timetable_fails(self):
+        radar = {"rollcalls": [{"rollcall_id": "r1", "is_radar": True}]}
+        client, fake = self.make_client(
+            [(200, radar), (200, {"courses": [{"id": 1}]}), (503, {"message": "busy"})]
+        )
+        try:
+            response = client.get_active_rollcalls(rollcall_date="2026-12-17")
+        finally:
+            client.close()
+        self.assertEqual([item.key for item in response.rollcalls], ["r1"])
+        self.assertIn("HTTP 503", response.source_errors["timetable"])
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_active_rollcalls_relogin_signal_from_secondary_source_is_not_swallowed(self):
+        radar = {"rollcalls": []}
+        client, _fake = self.make_client([(200, radar), (401, {"message": "unauthorized"})])
+        try:
+            with self.assertRaises(TronClassError) as ctx:
+                client.get_active_rollcalls(rollcall_date="2026-12-17")
+        finally:
+            client.close()
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_fetch_active_rollcalls_prefers_two_source_method(self):
+        from usst_rollcall.watcher import fetch_active_rollcalls
+
+        class Dual:
+            def get_rollcalls(self):
+                raise AssertionError("应优先调用两路合并方法")
+
+            def get_active_rollcalls(self):
+                return RollcallResponse(rollcalls=[make_rollcall(id="merged")])
+
+        result = fetch_active_rollcalls(Dual())
+        self.assertEqual([item.id for item in result.rollcalls], ["merged"])
+        legacy = RollcallResponse(rollcalls=[make_rollcall(id="legacy")])
+
+        class Legacy:
+            def get_rollcalls(self):
+                return legacy
+
+        self.assertEqual(fetch_active_rollcalls(Legacy()).rollcalls[0].id, "legacy")
 
 
 if __name__ == "__main__":
