@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import time
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 from urllib.parse import urljoin
 
 import httpx
 
 from .config import HttpConfig
-from .models import RollcallResponse
+from .models import RollcallResponse, merge_rollcall_sources
 from .retry_policy import parse_retry_after
 from .session import SessionStore
+
+
+COURSE_CACHE_TTL_SECONDS = 30 * 60
 
 
 class TronClassError(RuntimeError):
@@ -29,6 +35,8 @@ class TronClassClient:
         self.http_config = http_config
         self.session_store = session_store
         self.tokens = session_store.load()
+        self._course_ids: list[str] | None = None
+        self._course_ids_expire_at = 0.0
         self.client = httpx.Client(
             base_url=http_config.base_url,
             timeout=http_config.timeout_seconds,
@@ -107,6 +115,83 @@ class TronClassClient:
             params={"api_version": self.http_config.api_version},
         )
         return RollcallResponse.model_validate(data)
+
+    @staticmethod
+    def _extract_course_ids(payload: Any) -> list[str]:
+        rows: Any = None
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            for key in ("courses", "data", "items"):
+                if isinstance(payload.get(key), list):
+                    rows = payload[key]
+                    break
+        if rows is None:
+            raise TronClassError("GET /api/my-courses returned an unrecognized course list")
+        course_ids: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            value = row.get("id")
+            if isinstance(value, bool) or value is None:
+                continue
+            course_id = str(value).strip()
+            if course_id and course_id not in seen:
+                seen.add(course_id)
+                course_ids.append(course_id)
+        return course_ids
+
+    def get_course_ids(self, *, refresh: bool = False) -> list[str]:
+        """取当前账号的课程 id；课表查询需要它，长驻进程缓存半小时。"""
+        if (
+            not refresh
+            and self._course_ids is not None
+            and time.monotonic() < self._course_ids_expire_at
+        ):
+            return list(self._course_ids)
+        data = self._json_request("GET", "/api/my-courses", params={"per_page": 1000})
+        course_ids = self._extract_course_ids(data)
+        self._course_ids = course_ids
+        self._course_ids_expire_at = time.monotonic() + COURSE_CACHE_TTL_SECONDS
+        return list(course_ids)
+
+    def get_timetable_rollcalls(
+        self,
+        course_ids: Sequence[str] | None = None,
+        *,
+        rollcall_date: str | None = None,
+    ) -> RollcallResponse:
+        ids = [str(course_id) for course_id in course_ids] if course_ids is not None else self.get_course_ids()
+        if not ids:
+            return RollcallResponse()
+        params: list[tuple[str, str]] = [("course_ids[]", course_id) for course_id in ids]
+        if rollcall_date:
+            params.append(("rollcall_date", rollcall_date))
+        data = self._json_request("GET", "/api/timetable_rollcalls", params=params)
+        return RollcallResponse.model_validate(data)
+
+    def get_active_rollcalls(self, *, rollcall_date: str | None = None) -> RollcallResponse:
+        """合并雷达与课表两路活动签到；课表来源故障时仍返回雷达结果并标明原因。"""
+        radar = self.get_rollcalls()
+        source_errors: dict[str, str] = {}
+        timetable_rollcalls = []
+        try:
+            date_value = rollcall_date or datetime.now().astimezone().date().isoformat()
+            timetable = self.get_timetable_rollcalls(rollcall_date=date_value)
+            timetable_rollcalls = timetable.rollcalls
+        except TronClassError as error:
+            if error.status_code == 401:
+                raise
+            source_errors["timetable"] = str(error)
+        except httpx.HTTPError as error:
+            source_errors["timetable"] = f"{type(error).__name__}: {error}"
+        except ValueError as error:
+            source_errors["timetable"] = f"响应格式无法识别：{error}"
+        merged = merge_rollcall_sources(
+            [("radar", radar.rollcalls), ("timetable", timetable_rollcalls)]
+        )
+        return RollcallResponse(rollcalls=merged, source_errors=source_errors)
 
     def get_profile(self) -> Any:
         return self._json_request("GET", "/api/profile")
