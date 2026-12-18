@@ -142,6 +142,9 @@ def build_sign_message(account_name: str, rollcall: Rollcall, result: SignResult
         f"课程：{course}",
         f"签到方式：{sign_type}",
     ]
+    if result.number_code:
+        source = f"（字段：{result.number_code_source}）" if result.number_code_source else ""
+        common.append(f"签到码：{result.number_code}{source}")
     if not result.success and not result.attempted and (rollcall.is_qr or method == "qrcode"):
         lines = [
             "检测到二维码签到，本工具不会自动提交，请立即手动完成。",

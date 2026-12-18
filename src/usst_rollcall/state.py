@@ -57,6 +57,8 @@ class StateStore:
                 sign_retryable INTEGER NOT NULL DEFAULT 0,
                 sign_next_retry_at TEXT,
                 sign_error_kind TEXT,
+                sign_number_code TEXT,
+                sign_number_code_source TEXT,
                 raw_json TEXT NOT NULL,
                 PRIMARY KEY (account_id, rollcall_key)
             )
@@ -130,6 +132,8 @@ class StateStore:
                 sign_retryable INTEGER NOT NULL DEFAULT 0,
                 sign_next_retry_at TEXT,
                 sign_error_kind TEXT,
+                sign_number_code TEXT,
+                sign_number_code_source TEXT,
                 raw_json TEXT NOT NULL,
                 PRIMARY KEY (account_id, rollcall_key)
             )
@@ -167,6 +171,8 @@ class StateStore:
             "sign_retryable": "ALTER TABLE rollcall_events ADD COLUMN sign_retryable INTEGER NOT NULL DEFAULT 0",
             "sign_next_retry_at": "ALTER TABLE rollcall_events ADD COLUMN sign_next_retry_at TEXT",
             "sign_error_kind": "ALTER TABLE rollcall_events ADD COLUMN sign_error_kind TEXT",
+            "sign_number_code": "ALTER TABLE rollcall_events ADD COLUMN sign_number_code TEXT",
+            "sign_number_code_source": "ALTER TABLE rollcall_events ADD COLUMN sign_number_code_source TEXT",
         }
         for column, sql in migrations.items():
             if column not in columns:
@@ -483,6 +489,10 @@ class StateStore:
             rollcall_id=row["rollcall_key"],
             retryable=retryable,
             error_kind=row["sign_error_kind"] if "sign_error_kind" in row.keys() else None,
+            number_code=row["sign_number_code"] if "sign_number_code" in row.keys() else None,
+            number_code_source=(
+                row["sign_number_code_source"] if "sign_number_code_source" in row.keys() else None
+            ),
         )
 
     def get_final_sign_result(
@@ -495,7 +505,8 @@ class StateStore:
         row = self.conn.execute(
             """
             SELECT rollcall_key, type_label, sign_attempted_at, sign_status,
-                   sign_message, sign_attempt_count, sign_retryable, sign_error_kind
+                   sign_message, sign_attempt_count, sign_retryable, sign_error_kind,
+                   sign_number_code, sign_number_code_source
             FROM rollcall_events
             WHERE account_id = ? AND rollcall_key = ?
             """,
@@ -518,7 +529,8 @@ class StateStore:
             SELECT rollcall_key, course_title, type_label, notification_sent_at,
                    result_notification_sent_at, result_notification_attempt_count,
                    sign_attempted_at, sign_status, sign_message,
-                   sign_attempt_count, sign_retryable, sign_error_kind
+                   sign_attempt_count, sign_retryable, sign_error_kind,
+                   sign_number_code, sign_number_code_source
             FROM rollcall_events
             WHERE sign_attempted_at IS NOT NULL
               AND result_notification_sent_at IS NULL
@@ -541,7 +553,8 @@ class StateStore:
             UPDATE rollcall_events
             SET sign_attempted_at = ?, sign_status = ?, sign_message = ?,
                 sign_attempt_count = sign_attempt_count + 1,
-                sign_retryable = ?, sign_error_kind = ?, sign_next_retry_at = NULL
+                sign_retryable = ?, sign_error_kind = ?, sign_next_retry_at = NULL,
+                sign_number_code = ?, sign_number_code_source = ?
             WHERE account_id = ? AND rollcall_key = ?
             """,
             (
@@ -550,6 +563,8 @@ class StateStore:
                 result.message,
                 1 if result.retryable else 0,
                 result.error_kind,
+                result.number_code,
+                result.number_code_source,
                 account_id,
                 rollcall_key,
             ),

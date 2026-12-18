@@ -173,6 +173,8 @@ class SignResult(BaseModel):
     error_kind: str | None = None
     retry_after_seconds: float | None = None
     submitted_location: dict[str, Any] | None = None
+    number_code: str | None = None
+    number_code_source: str | None = None
 
 
 class LoginResult(BaseModel):

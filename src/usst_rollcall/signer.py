@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -136,22 +137,37 @@ def confirm_sign_submission(
     return None, f"submission status response not recognized: {_summarize_payload(detail)}", "unconfirmed", None
 
 
-def find_number_code(payload: Any) -> str | None:
-    if isinstance(payload, dict):
-        for key in ("number_code", "numberCode", "number"):
-            value = payload.get(key)
-            if value is not None and str(value).strip():
-                return str(value).strip()
-        for value in payload.values():
-            found = find_number_code(value)
-            if found:
-                return found
-    if isinstance(payload, list):
-        for item in payload:
-            found = find_number_code(item)
-            if found:
-                return found
+_NUMBER_CODE_FIELDS = ("number_code", "numberCode")
+_NUMBER_CODE_PATTERN = re.compile(r"[0-9]{4}")
+
+
+class NumberCodeMatch(NamedTuple):
+    code: str
+    source: str
+
+
+def extract_number_code(payload: Any) -> NumberCodeMatch | None:
+    """只从签到详情顶层的数字码字段读取四位 ASCII 数字，其他字段一律忽略。"""
+    if not isinstance(payload, dict):
+        return None
+    for key in _NUMBER_CODE_FIELDS:
+        value = payload.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            value = str(value)
+        elif isinstance(value, str):
+            value = value.strip()
+        else:
+            continue
+        if _NUMBER_CODE_PATTERN.fullmatch(value):
+            return NumberCodeMatch(code=value, source=key)
     return None
+
+
+def find_number_code(payload: Any) -> str | None:
+    match = extract_number_code(payload)
+    return match.code if match is not None else None
 
 
 def is_rollcall_expired(rollcall: Rollcall) -> bool:
@@ -277,8 +293,8 @@ def attempt_number_sign(client: TronClassClient, rollcall_id: str, config: SignC
             rollcall_id=rollcall_id,
         )
     detail = client.get_student_rollcalls(rollcall_id)
-    number_code = find_number_code(detail)
-    if not number_code:
+    match = extract_number_code(detail)
+    if match is None:
         return SignResult(
             attempted=False,
             success=False,
@@ -289,28 +305,32 @@ def attempt_number_sign(client: TronClassClient, rollcall_id: str, config: SignC
             retryable=False,
             error_kind="number_code_unavailable",
         )
-    raw = client.answer_number_rollcall(rollcall_id, number_code, resolve_device_id(config))
+    raw = client.answer_number_rollcall(rollcall_id, match.code, resolve_device_id(config))
     confirmed, message, kind, retry_after = confirm_sign_submission(client, rollcall_id, raw)
     if confirmed is True:
         return SignResult(
             attempted=True,
             success=True,
             method="number",
-            message=f"number rollcall signed; {message}",
+            message=f"number rollcall signed with code {match.code} from {match.source}; {message}",
             rollcall_id=rollcall_id,
             raw=raw,
+            number_code=match.code,
+            number_code_source=match.source,
         )
     retryable = kind not in NON_RETRYABLE_KINDS
     return SignResult(
         attempted=True,
         success=False,
         method="number",
-        message=f"number rollcall not confirmed; {message}",
+        message=f"number rollcall not confirmed using code {match.code} from {match.source}; {message}",
         rollcall_id=rollcall_id,
         raw=raw,
         retryable=retryable,
         error_kind=kind or "unconfirmed",
         retry_after_seconds=retry_after,
+        number_code=match.code,
+        number_code_source=match.source,
     )
 
 

@@ -30,7 +30,14 @@ from usst_rollcall.models import NotificationMessage, Rollcall, RollcallResponse
 from usst_rollcall.notify import Notifier, compose_email
 from usst_rollcall.retry_policy import compute_backoff_delay, parse_retry_after
 from usst_rollcall.session import SessionStore
-from usst_rollcall.signer import attempt_number_sign, attempt_radar_sign, attempt_sign, classify_exception
+from usst_rollcall.signer import (
+    attempt_number_sign,
+    attempt_radar_sign,
+    attempt_sign,
+    classify_exception,
+    extract_number_code,
+    find_number_code,
+)
 from usst_rollcall.state import StateStore
 from usst_rollcall.watcher import (
     NOTIFICATION_RETRY_MAX_ATTEMPTS,
@@ -100,6 +107,61 @@ def make_rollcall(**overrides):
 
 
 class SignerTests(unittest.TestCase):
+    def test_number_extraction_requires_explicit_four_digit_field(self):
+        valid = [
+            ({"number_code": "0042"}, "0042", "number_code"),
+            ({"number_code": " 4829 "}, "4829", "number_code"),
+            ({"number_code": 4829}, "4829", "number_code"),
+            ({"numberCode": "0067"}, "0067", "numberCode"),
+            ({"number_code": "123", "numberCode": "4829"}, "4829", "numberCode"),
+        ]
+        for payload, expected, source in valid:
+            with self.subTest(payload=payload):
+                self.assertEqual(find_number_code(payload), expected)
+                match = extract_number_code(payload)
+                self.assertIsNotNone(match)
+                self.assertEqual(match.code, expected)
+                self.assertEqual(match.source, source)
+
+        invalid = [
+            None,
+            [],
+            {},
+            {"status": "absent"},
+            {"number": "1234"},
+            {"course": {"number_code": "1234"}},
+            {"number_code": None},
+            {"number_code": ""},
+            {"number_code": "123"},
+            {"number_code": "12345"},
+            {"number_code": "12a4"},
+            {"number_code": "12 4"},
+            {"number_code": "１２３４"},
+            {"number_code": True},
+            {"number_code": False},
+            {"number_code": 1234.0},
+            {"number_code": 0},
+            {"number_code": -1234},
+            {"number_code": ["1234"]},
+            {"number_code": {"value": "1234"}},
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                self.assertIsNone(find_number_code(payload))
+                self.assertIsNone(extract_number_code(payload))
+
+    def test_number_sign_does_not_submit_non_code_fields(self):
+        config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
+        client = FakeSignClient(
+            number_responses=[None],
+            details=[{"number": "1234", "course": {"number_code": "5678"}}],
+        )
+        result = attempt_number_sign(client, "r1", config)
+        self.assertFalse(result.success)
+        self.assertFalse(result.attempted)
+        self.assertEqual(result.error_kind, "number_code_unavailable")
+        self.assertEqual(client.number_payloads, [])
+
     def test_radar_explicit_failure_tries_next_candidate(self):
         client = FakeSignClient(
             radar_responses=[{"success": False, "message": "too far"}, {"success": True}],
@@ -158,30 +220,36 @@ class SignerTests(unittest.TestCase):
         config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
         client = FakeSignClient(
             number_responses=[None],
-            details=[{"number_code": "42"}, {"status": "present"}],
+            details=[{"number_code": "0042"}, {"status": "present"}],
         )
         result = attempt_number_sign(client, "r1", config)
         self.assertTrue(result.success)
-        self.assertEqual(client.number_payloads, [("42", "dev")])
+        self.assertEqual(client.number_payloads, [("0042", "dev")])
         self.assertEqual(client.detail_calls, 2)
+        self.assertEqual(result.number_code, "0042")
+        self.assertEqual(result.number_code_source, "number_code")
+        self.assertIn("code 0042 from number_code", result.message)
 
     def test_number_sign_unconfirmed_is_retryable_failure(self):
         config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
         client = FakeSignClient(
             number_responses=[None],
-            details=[{"number_code": "42"}, {"status": "absent"}],
+            details=[{"number_code": "0042"}, {"status": "absent"}],
         )
         result = attempt_number_sign(client, "r1", config)
         self.assertFalse(result.success)
         self.assertTrue(result.attempted)
         self.assertTrue(result.retryable)
         self.assertEqual(result.error_kind, "unconfirmed")
+        self.assertEqual(result.number_code, "0042")
+        self.assertEqual(result.number_code_source, "number_code")
+        self.assertIn("code 0042 from number_code", result.message)
 
     def test_number_sign_rejected_response_is_failure(self):
         config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
         client = FakeSignClient(
             number_responses=[{"success": False}],
-            details=[{"number_code": "42"}],
+            details=[{"number_code": "0042"}],
         )
         result = attempt_number_sign(client, "r1", config)
         self.assertFalse(result.success)
@@ -194,7 +262,7 @@ class SignerTests(unittest.TestCase):
         config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
         client = FakeSignClient(
             number_responses=[{"success": True}],
-            details=[{"number_code": "42"}, {"status": "absent"}],
+            details=[{"number_code": "0042"}, {"status": "absent"}],
         )
         result = attempt_number_sign(client, "r1", config)
         self.assertFalse(result.success)
@@ -228,7 +296,7 @@ class SignerTests(unittest.TestCase):
         config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
         client = FakeSignClient(
             number_responses=[TronClassError("PUT failed: HTTP 429", status_code=429, retry_after_seconds=120.0)],
-            details=[{"number_code": "42"}],
+            details=[{"number_code": "0042"}],
         )
         rollcall = Rollcall(id="r1", course_title="Math", is_number=True)
         result = attempt_sign(client, rollcall, config)
@@ -242,7 +310,7 @@ class SignerTests(unittest.TestCase):
         config = SignConfig(enabled=True, number_enabled=True, device_id="dev")
         client = FakeSignClient(
             number_responses=[TronClassError("PUT failed: HTTP 400", status_code=400)],
-            details=[{"number_code": "42"}],
+            details=[{"number_code": "0042"}],
         )
         rollcall = Rollcall(id="r1", course_title="Math", is_number=True)
         result = attempt_sign(client, rollcall, config)
@@ -379,7 +447,7 @@ class DiagnosticsTests(unittest.TestCase):
         config = SignConfig(enabled=True, number_enabled=True, notify_result=True, device_id="dev")
         account = AccountConfig(id="main", name="Main")
         rollcall = Rollcall(id="n1", course_title="Math", is_number=True, status="absent")
-        client = FakeSignClient(details=[{"number_code": "42"}])
+        client = FakeSignClient(details=[{"number_code": "0042"}])
         with tempfile.TemporaryDirectory() as tmp, StateStore(Path(tmp) / "state.sqlite3") as state:
             state.upsert_seen("main", rollcall)
             with patch("usst_rollcall.cli.console.print"):
@@ -887,6 +955,68 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertIn("签到地点：示例教学楼\n", body)
         self.assertIn("结果：已签到（平台已确认）\n", body)
         self.assertNotIn("radar rollcall", body)
+
+    def test_number_success_records_plaintext_code_and_source(self):
+        notifier = FakeNotifier()
+        sign_config = SignConfig(enabled=True, number_enabled=True, notify_result=True, device_id="dev")
+        rollcall = make_rollcall(id="n1", course_title=self.COURSE, is_radar=False, is_number=True)
+        result = SignResult(
+            attempted=True,
+            success=True,
+            method="number",
+            message="number rollcall signed with code 0042 from number_code; sign status confirmed",
+            rollcall_id="n1",
+            number_code="0042",
+            number_code_source="number_code",
+        )
+        with tempfile.TemporaryDirectory() as tmp, StateStore(Path(tmp) / "state.sqlite3") as state:
+            with patch("usst_rollcall.watcher.attempt_sign", return_value=result):
+                poll_once("main", self.ACCOUNT, RollcallClient([rollcall]), state, notifier, sign_config)
+            row = state.conn.execute(
+                """
+                SELECT sign_status, sign_message, sign_number_code, sign_number_code_source
+                FROM rollcall_events WHERE account_id = ? AND rollcall_key = ?
+                """,
+                ("main", "n1"),
+            ).fetchone()
+            self.assertEqual(row["sign_status"], "success")
+            self.assertEqual(row["sign_message"], result.message)
+            self.assertEqual(row["sign_number_code"], "0042")
+            self.assertEqual(row["sign_number_code_source"], "number_code")
+            self.assertEqual(len(notifier.messages), 1)
+            body = notifier.messages[0].body
+            self.assertIn("签到方式：数字签到", body)
+            self.assertIn("签到码：0042（字段：number_code）", body)
+            self.assertIn("结果：已签到（平台已确认）", body)
+
+    def test_persisted_number_code_is_restored_for_retried_notification(self):
+        rollcall = make_rollcall(id="n1", course_title=self.COURSE, is_radar=False, is_number=True)
+        result = SignResult(
+            attempted=True,
+            success=True,
+            method="number",
+            message="number rollcall signed with code 0042 from number_code; sign status confirmed",
+            rollcall_id="n1",
+            number_code="0042",
+            number_code_source="number_code",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            with StateStore(path) as state:
+                state.upsert_seen("main", rollcall)
+                state.mark_sign_result("main", "n1", result)
+            with StateStore(path) as reopened:
+                final_result = reopened.get_final_sign_result("main", "n1", max_attempts=10)
+                self.assertIsNotNone(final_result)
+                self.assertEqual(final_result.number_code, "0042")
+                self.assertEqual(final_result.number_code_source, "number_code")
+                pending = reopened.list_pending_final_results(max_attempts=10)
+                self.assertEqual(len(pending), 1)
+                restored = pending[0][1]
+                self.assertEqual(restored.number_code, "0042")
+                message = build_sign_message(self.ACCOUNT, rollcall, restored)
+                self.assertIn("签到码：0042（字段：number_code）", message.body)
+                self.assertIn("结果：已签到（平台已确认）", message.body)
 
     def test_success_notification_retry_rebuilds_full_result_after_restart(self):
         sign_config = SignConfig(enabled=True, radar_enabled=True, notify_result=True, device_id="dev")
@@ -1446,6 +1576,11 @@ class NotificationDeliveryTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual(migrated.list_pending_final_results(max_attempts=10), [])
+                columns = {
+                    row["name"] for row in migrated.conn.execute("PRAGMA table_info(rollcall_events)").fetchall()
+                }
+                self.assertIn("sign_number_code", columns)
+                self.assertIn("sign_number_code_source", columns)
 
 
 class LoggingAndLockTests(unittest.TestCase):
